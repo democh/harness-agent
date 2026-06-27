@@ -15,6 +15,7 @@ dependencies = [
     "openpyxl>=3.1.5",
     "pypdf2>=3.0.1",
     "python-multipart>=0.0.32",
+    "chardet>=7.4.3",
 ]
 
 [project.optional-dependencies]

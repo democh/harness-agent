@@ -7,7 +7,10 @@ from .builder import (
     build_planning_prompt,
     build_reflection_prompt,
     build_evaluation_prompt,
+    build_chart_guide,
+    load_intent_guide,
 )
+from .intent_detector import IntentDetector, IntentDef, INTENT_REGISTRY
 
 __all__ = [
     "_load_md",
@@ -17,4 +20,9 @@ __all__ = [
     "build_planning_prompt",
     "build_reflection_prompt",
     "build_evaluation_prompt",
+    "build_chart_guide",
+    "load_intent_guide",
+    "IntentDetector",
+    "IntentDef",
+    "INTENT_REGISTRY",
 ]

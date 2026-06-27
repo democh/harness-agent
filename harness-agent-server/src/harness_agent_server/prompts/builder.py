@@ -95,3 +95,13 @@ def build_evaluation_prompt(goal: str, context: str, candidates: str) -> str:
         context=context[:1500] if len(context) > 1500 else context,
         candidates=candidates,
     )
+
+
+def build_chart_guide() -> str:
+    """读取 charts.md 作为图表使用指南，仅在检测到图表意图时加载。"""
+    return _load_md("charts.md")
+
+
+def load_intent_guide(filename: str) -> str:
+    """通用意图 guide 加载器：读取 md/ 目录下指定文件。"""
+    return _load_md(filename)

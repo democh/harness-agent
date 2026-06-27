@@ -1,7 +1,7 @@
-"""Web 搜索工具：百度搜索 + 智能正文提取。
+"""Web 搜索工具：百度/Bing 搜索 + 智能正文提取。
 
 架构设计：
-- 搜索层：StealthyFetcher（百度反爬要求浏览器渲染）
+- 搜索层：StealthyFetcher（反爬要求浏览器渲染），支持百度和 Bing
 - 正文提取层：httpx 轻量优先（~1s），失败自动降级 StealthyFetcher（~10s）
 - 并发层：ThreadPoolExecutor 并行抓取多页正文
 - 安全层：全链路停止信号检查
@@ -18,6 +18,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
 import httpx
+import chardet
 from scrapling import StealthyFetcher
 
 from .base import Tool
@@ -104,6 +105,8 @@ _STEALTHY_KWARGS: dict[str, Any] = {
     "hide_canvas": True,
     "block_ads": True,
     "timeout": 25_000,
+    "google_search": False,
+    "extra_headers": {"Referer": "https://www.baidu.com/"},
 }
 
 
@@ -249,8 +252,13 @@ def _build_baidu_search_url(query: str) -> str:
     return f"https://www.baidu.com/s?wd={quote(query)}"
 
 
+def _build_bing_search_url(query: str) -> str:
+    """构建 Bing 搜索 URL。"""
+    return f"https://www.bing.com/search?q={quote(query)}"
+
+
 def _baidu_page_action(page):
-    """等待搜索结果加载并检查验证。"""
+    """等待百度搜索结果加载并检查验证。"""
     _check_stopped()
     try:
         page.wait_for_selector("div.c-container, div.result", timeout=12000)
@@ -262,6 +270,21 @@ def _baidu_page_action(page):
     title = page.title() or ""
     if "安全验证" in title or "验证" in title:
         raise Exception("触发百度安全验证")
+
+
+def _bing_page_action(page):
+    """等待 Bing 搜索结果加载并检查验证。"""
+    _check_stopped()
+    try:
+        page.wait_for_selector("li.b_algo", timeout=12000)
+    except Exception:
+        logger.warning("Bing 搜索结果容器未找到")
+        return
+    _check_stopped()
+    time.sleep(0.3)
+    title = page.title() or ""
+    if "验证" in title or "captcha" in title.lower():
+        raise Exception("触发 Bing 安全验证")
 
 
 def _search_baidu(query: str, count: int) -> list[dict]:
@@ -316,7 +339,7 @@ def _search_baidu(query: str, count: int) -> list[dict]:
 
 
 def _extract_snippet(item, title: str) -> str:
-    """从搜索结果条目中提取摘要文本。"""
+    """从百度搜索结果条目中提取摘要文本。"""
     for sel in (".c-abstract", ".c-row span", ".c-span-last p", "p"):
         snippet_els = item.css(sel) if hasattr(item, "css") else []
         for sel_el in snippet_els:
@@ -331,6 +354,56 @@ def _extract_snippet(item, title: str) -> str:
     return ""
 
 
+def _search_bing(query: str, count: int) -> list[dict]:
+    """执行 Bing 搜索，返回结果列表。"""
+    _check_stopped()
+    search_url = _build_bing_search_url(query)
+
+    resp = StealthyFetcher.fetch(
+        search_url,
+        page_action=_bing_page_action,
+        network_idle=True,
+        **_STEALTHY_KWARGS,
+    )
+
+    # 解析 Bing 搜索结果
+    items = resp.css("li.b_algo")
+    if not items:
+        items = resp.find_all("li", attrs={"class": lambda c: c and "b_algo" in c})
+
+    results: list[dict] = []
+    for item in items:
+        if len(results) >= count:
+            break
+
+        # 提取标题和链接
+        h2 = item.css("h2") or item.find_all("h2")
+        if not h2:
+            continue
+        a_tag = h2[0].find_all("a") if hasattr(h2[0], "find_all") else []
+        if not a_tag:
+            continue
+
+        a = a_tag[0]
+        title = _get_text(a)
+        link = a.attrib.get("href", "")
+        if not title or len(title) < 4 or not link:
+            continue
+
+        # 提取摘要
+        snippet = ""
+        p_els = item.css("p") or item.find_all("p")
+        for p in p_els:
+            text = _get_text(p)
+            if text and len(text) > 20:
+                snippet = text
+                break
+
+        results.append({"title": title, "url": link, "snippet": snippet})
+
+    return results
+
+
 # ── 正文提取：httpx 优先 + 浏览器降级 ────────────────────────────
 
 # 需要浏览器渲染的域名模式（SPA / 重度 JS）
@@ -343,6 +416,12 @@ _JS_RENDER_DOMAINS = (
 _HEAVY_SITES = (
     "investing.com", "tradingview.com", "bloomberg.com", "reuters.com",
     "wsj.com", "ft.com",
+)
+
+# 搜索引擎中间页/跳转页域名（不应作为正文提取目标）
+_SEARCH_ENGINE_DOMAINS = (
+    "soso.com", "sogou.com", "so.com", "baidu.com/link",
+    "google.com/url", "bing.com/ck",
 )
 
 # 默认浏览器超时 / 重度站点超时
@@ -405,6 +484,82 @@ class _SimpleHTMLExtractor(HTMLParser):
             self._buffer += data
 
 
+def _detect_encoding(raw: bytes, content_type: str) -> str:
+    """多策略编码检测，优先级：meta charset > HTTP header charset > chardet > utf-8。"""
+    # 1. 从 HTML meta 标签检测（取前 4096 bytes 即可）
+    head = raw[:4096]
+    # <meta charset="UTF-8">
+    m = re.search(rb'<meta[^>]+charset=["\']?([^"\';\s>]+)', head, re.IGNORECASE)
+    if m:
+        return m.group(1).decode('ascii', errors='ignore').strip()
+    # <meta http-equiv="Content-Type" content="text/html; charset=xxx">
+    m = re.search(rb'<meta[^>]+content=["\'][^"\']*(charset=)([^"\';\s]+)', head, re.IGNORECASE)
+    if m:
+        return m.group(2).decode('ascii', errors='ignore').strip()
+
+    # 2. 从 HTTP Content-Type header 提取 charset
+    ct_match = re.search(r'charset=([^\s;]+)', content_type, re.IGNORECASE)
+    if ct_match:
+        return ct_match.group(1).strip()
+
+    # 3. chardet 自动检测
+    detection = chardet.detect(raw[:8192])
+    if detection and detection.get('encoding') and detection.get('confidence', 0) > 0.5:
+        enc = detection['encoding']
+        # chardet 可能返回 'GB2312' 但实际用 'GBK' 更兼容
+        if enc.upper() in ('GB2312', 'GB18030'):
+            return 'GBK'
+        return enc
+
+    # 4. 智能 fallback：尝试 UTF-8 解码，若失败则用 GBK（中文网站常见）
+    try:
+        raw[:4096].decode('utf-8')
+        return 'utf-8'
+    except UnicodeDecodeError:
+        return 'GBK'
+
+
+def _decode_html(raw: bytes, content_type: str) -> str:
+    """智能解码 HTML 原始字节为字符串。"""
+    encoding = _detect_encoding(raw, content_type)
+    # 规范化编码名称
+    encoding = encoding.lower().replace('-', '').replace('_', '')
+    # 常见别名映射
+    _ENCODING_ALIASES = {
+        'gbk': 'gbk', 'gb2312': 'gbk', 'gb18030': 'gb18030',
+        'utf8': 'utf-8', 'unicode': 'utf-8',
+        'big5': 'big5', 'euckr': 'euc-kr', 'eucjp': 'euc-jp',
+        'shiftjis': 'shift_jis', 'latin1': 'latin-1',
+        'iso88591': 'latin-1', 'ascii': 'ascii',
+    }
+    normalized = _ENCODING_ALIASES.get(encoding, encoding)
+    # 恢复标准名称中的连字符
+    if normalized == 'utf8':
+        normalized = 'utf-8'
+
+    try:
+        return raw.decode(normalized, errors='replace')
+    except (UnicodeDecodeError, LookupError):
+        # 编码名称无效时 fallback
+        try:
+            return raw.decode('utf-8', errors='replace')
+        except Exception:
+            return raw.decode('gbk', errors='replace')
+
+
+def _clean_text(text: str) -> str:
+    """清理解码后的文本，移除乱码/控制字符。"""
+    # 移除常见乱码占位符（U+FFFD replacement character）
+    text = text.replace('\ufffd', '')
+    # 移除控制字符（保留换行/制表）
+    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+    # 移除连续乱码模式（如连续的?或连续的特殊符号）
+    text = re.sub(r'[?？]{3,}', '', text)
+    # 压缩多余空白
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
+
 def _extract_with_httpx(url: str) -> dict:
     """使用 httpx 快速抓取并提取正文（无 JS 渲染）。"""
     _check_stopped()
@@ -423,7 +578,12 @@ def _extract_with_httpx(url: str) -> dict:
     if "text/html" not in content_type and "application/xhtml" not in content_type:
         return {"url": final_url, "content": "", "error": "非 HTML 页面"}
 
-    html = resp.text
+    # 使用原始字节 + 智能编码检测（避免 httpx 默认 ISO-8859-1 导致中文乱码）
+    raw_bytes = resp.content
+    if not raw_bytes or len(raw_bytes) < 100:
+        return {"url": final_url, "content": "", "error": "页面内容为空"}
+
+    html = _decode_html(raw_bytes, content_type)
     if not html or len(html) < 100:
         return {"url": final_url, "content": "", "error": "页面内容为空"}
 
@@ -446,6 +606,9 @@ def _extract_with_httpx(url: str) -> dict:
         meta_desc = _extract_meta_description(html)
         if meta_desc:
             content = meta_desc + ("\n\n" + content if content else "")
+
+    # 清理乱码/控制字符
+    content = _clean_text(content)
 
     if content and len(content) > 30:
         if len(content) > 5000:
@@ -483,6 +646,8 @@ def _extract_with_browser(url: str, timeout: int = _BROWSER_TIMEOUT) -> dict:
             disable_resources=True,
             network_idle=False,  # 不等待网络空闲，加速
             timeout=timeout,
+            google_search=False,
+            extra_headers={"Referer": _build_referer(url)},
         )
 
         paragraphs: list[str] = []
@@ -499,6 +664,9 @@ def _extract_with_browser(url: str, timeout: int = _BROWSER_TIMEOUT) -> dict:
                     paragraphs.append(text)
 
         content = "\n\n".join(paragraphs)
+        # 清理可能的乱码/控制字符
+        content = _clean_text(content)
+
         if content and len(content) > 30:
             if len(content) > 5000:
                 content = content[:5000] + "\n...[内容已截断]"
@@ -524,6 +692,11 @@ def _is_heavy_site(url: str) -> bool:
 def _extract_page_content(url: str) -> dict:
     """智能正文提取：httpx 优先，失败自动降级浏览器。"""
     _check_stopped()
+
+    # 过滤搜索引擎中间页（不值得提取正文）
+    if any(domain in url for domain in _SEARCH_ENGINE_DOMAINS):
+        logger.debug(f"跳过搜索引擎中间页: {url[:80]}")
+        return {"url": url, "content": "", "error": "搜索引擎中间页，跳过"}
 
     # 根据站点类型选择浏览器超时
     browser_timeout = _BROWSER_TIMEOUT_HEAVY if _is_heavy_site(url) else _BROWSER_TIMEOUT
@@ -626,7 +799,7 @@ def _format_markdown(
 # ── Tool 类定义 ───────────────────────────────────────────────────
 
 class WebSearchTool(Tool):
-    """联网搜索工具：百度搜索 + 可选正文提取。"""
+    """联网搜索工具：支持百度和 Bing 搜索 + 可选正文提取。"""
 
     name = "web_search"
     description = (
@@ -639,6 +812,11 @@ class WebSearchTool(Tool):
             "query": {
                 "type": "string",
                 "description": "搜索关键词，仅填写搜索主题，禁止在关键词中拼接年份、日期等时间信息",
+            },
+            "engine": {
+                "type": "string",
+                "enum": ["baidu", "bing"],
+                "description": "搜索引擎，默认 baidu",
             },
             "count": {
                 "type": "integer",
@@ -659,6 +837,7 @@ class WebSearchTool(Tool):
     def run(
         self,
         query: str,
+        engine: str = "baidu",
         count: int = 10,
         fetch: bool = False,
         fetch_count: int = 0,
@@ -666,7 +845,10 @@ class WebSearchTool(Tool):
         # 自动剥离年份/时间词，搜索引擎结果自带时效
         query = _sanitize_query(query)
         try:
-            results = _search_baidu(query, count)
+            if engine == "bing":
+                results = _search_bing(query, count)
+            else:
+                results = _search_baidu(query, count)
         except _StoppedError:
             return "搜索已停止"
         except Exception as e:
@@ -675,12 +857,16 @@ class WebSearchTool(Tool):
         if not results:
             return f"# 搜索结果: {query}\n\n未找到相关结果。"
 
-        # 可选：批量解析百度跳转 URL → 真实 URL，再并发抓取正文
+        # 可选：批量解析跳转 URL → 真实 URL，再并发抓取正文
         page_contents = None
         if fetch and results:
             n = fetch_count or count
             raw_urls = [r["url"] for r in results[:n]]
-            real_urls = _resolve_baidu_redirects(raw_urls)
+            # 百度需要解析跳转链接，Bing 直接返回真实 URL
+            if engine == "baidu":
+                real_urls = _resolve_baidu_redirects(raw_urls)
+            else:
+                real_urls = raw_urls
             # 用真实 URL 替换结果中的跳转 URL，方便后续格式化和引用
             for i, r in enumerate(results[:n]):
                 r["url"] = real_urls[i]

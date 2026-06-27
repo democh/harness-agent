@@ -26,6 +26,7 @@ import * as echarts from 'echarts/core'
 import {
   BarChart, LineChart, PieChart, ScatterChart, RadarChart,
   FunnelChart, GaugeChart, TreemapChart, HeatmapChart, SunburstChart, CandlestickChart,
+  BoxplotChart, PictorialBarChart, SankeyChart, TreeChart, GraphChart,
 } from 'echarts/charts'
 import {
   TitleComponent, TooltipComponent, LegendComponent,
@@ -39,6 +40,7 @@ import rehypeKatex from 'rehype-katex'
 echarts.use([
   BarChart, LineChart, PieChart, ScatterChart, RadarChart,
   FunnelChart, GaugeChart, TreemapChart, HeatmapChart, SunburstChart, CandlestickChart,
+  BoxplotChart, PictorialBarChart, SankeyChart, TreeChart, GraphChart,
   TitleComponent, TooltipComponent, LegendComponent, GridComponent, RadarComponent,
   VisualMapComponent, CalendarComponent,
   CanvasRenderer,
@@ -528,6 +530,7 @@ type ChartView = 'preview' | 'code'
 interface ChartConfig {
   type: 'bar' | 'line' | 'pie' | 'scatter' | 'radar' | 'area'
     | 'funnel' | 'gauge' | 'treemap' | 'heatmap' | 'sunburst' | 'candlestick'
+    | 'boxplot' | 'pictorialBar' | 'sankey' | 'tree' | 'graph'
   title?: string
   xAxis?: string[]
   yAxis?: string[]
@@ -536,6 +539,8 @@ interface ChartConfig {
     data: unknown[]
     children?: unknown[]
     value?: number
+    links?: Array<{ source: string; target: string; value?: number }>
+    nodes?: Array<{ name: string; value?: number; symbolSize?: number }>
   }>
   legend?: boolean
   smooth?: boolean
@@ -543,6 +548,12 @@ interface ChartConfig {
   min?: number
   max?: number
   unit?: string
+  orient?: string
+  shape?: string
+  layout?: string
+  roam?: boolean
+  edgeLabel?: boolean
+  symbolSize?: number
 }
 
 function buildOption(cfg: ChartConfig): echarts.EChartsCoreOption {
@@ -769,6 +780,198 @@ function buildOption(cfg: ChartConfig): echarts.EChartsCoreOption {
           color: '#ef4444', color0: '#22c55e',
           borderColor: '#ef4444', borderColor0: '#22c55e',
         },
+      }],
+    }
+  }
+
+  // 箱线图
+  if (type === 'boxplot') {
+    const boxData = cfg.series[0]?.data ?? []
+    return {
+      color: colors,
+      title: cfg.title ? { text: cfg.title, left: 'center', textStyle: { fontSize: 14, fontWeight: 600, color: '#1e293b' } } : undefined,
+      tooltip: { trigger: 'item', formatter: (p: unknown) => { const d = (p as { data: number[] }).data; return `最小: ${d[1]}<br/>Q1: ${d[2]}<br/>中位数: ${d[3]}<br/>Q3: ${d[4]}<br/>最大: ${d[5]}` } },
+      xAxis: {
+        type: 'category',
+        data: cfg.xAxis ?? boxData.map((_, i) => `${i + 1}`),
+        axisLine: { lineStyle: { color: '#94a3b8' } },
+        axisLabel: { color: '#475569', fontSize: 11 },
+      },
+      yAxis: {
+        type: 'value',
+        scale: true,
+        splitLine: { lineStyle: { color: '#e2e8f0' } },
+        axisLine: { show: false },
+        axisLabel: { color: '#475569', fontSize: 11 },
+      },
+      grid: { left: 55, right: 20, top: cfg.title ? 40 : 20, bottom: 30 },
+      series: [{
+        type: 'boxplot',
+        data: boxData,
+        itemStyle: { color: '#fff', borderColor: colors[0], borderWidth: 2 },
+        emphasis: { itemStyle: { shadowBlur: 10, shadowColor: 'rgba(0,0,0,0.15)' } },
+      }],
+    }
+  }
+
+  // 象形柱图
+  if (type === 'pictorialBar') {
+    const maxVal = Math.max(...(cfg.series[0]?.data as number[] ?? [100]))
+    return {
+      color: colors,
+      title: cfg.title ? { text: cfg.title, left: 'center', textStyle: { fontSize: 14, fontWeight: 600, color: '#1e293b' } } : undefined,
+      tooltip: { trigger: 'axis' },
+      legend: cfg.legend !== false && cfg.series.length > 1 ? { bottom: 8, textStyle: { fontSize: 12 } } : undefined,
+      xAxis: {
+        type: 'category',
+        data: cfg.xAxis ?? (cfg.series[0]?.data as number[] ?? []).map((_, i) => `${i + 1}`),
+        axisLine: { lineStyle: { color: '#94a3b8' } },
+        axisLabel: { color: '#475569', fontSize: 11 },
+      },
+      yAxis: {
+        type: 'value',
+        max: maxVal * 1.2,
+        splitLine: { lineStyle: { color: '#e2e8f0' } },
+        axisLine: { show: false },
+        axisLabel: { color: '#475569', fontSize: 11 },
+      },
+      grid: { left: 50, right: 20, top: cfg.title ? 40 : 20, bottom: cfg.legend !== false && cfg.series.length > 1 ? 50 : 30 },
+      series: cfg.series.map((s, i) => ({
+        name: s.name || `系列${i + 1}`,
+        type: 'pictorialBar',
+        barCategoryGap: '40%',
+        symbol: cfg.shape || 'roundRect',
+        barWidth: '50%',
+        symbolRepeat: false,
+        symbolClip: true,
+        symbolPosition: 'start',
+        symbolSize: ['100%', '100%'],
+        data: s.data,
+        itemStyle: { color: colors[i % colors.length] },
+        emphasis: { itemStyle: { color: colors[(i + 1) % colors.length] } },
+      })),
+    }
+  }
+
+  // 桑基图
+  if (type === 'sankey') {
+    const nodes = cfg.series[0]?.nodes ?? []
+    const links = cfg.series[0]?.links ?? []
+    // DAG 循环检测：给出更友好的中文错误提示
+    const adj = new Map<string, Set<string>>()
+    for (const l of links as Array<{ source: string; target: string; value?: number }>) {
+      if (!adj.has(l.source)) adj.set(l.source, new Set())
+      adj.get(l.source)!.add(l.target)
+    }
+    const visited = new Set<string>()
+    const stack = new Set<string>()
+    const hasCycle = (node: string): boolean => {
+      if (stack.has(node)) return true
+      if (visited.has(node)) return false
+      visited.add(node)
+      stack.add(node)
+      for (const next of adj.get(node) ?? []) { if (hasCycle(next)) return true }
+      stack.delete(node)
+      return false
+    }
+    for (const n of nodes as Array<{ name: string }>) {
+      if (hasCycle(n.name)) throw new Error('桑基图数据存在循环（DAG 要求单向流动，不能有 A→B→A 的回流）')
+    }
+    return {
+      color: colors,
+      title: cfg.title ? { text: cfg.title, left: 'center', textStyle: { fontSize: 14, fontWeight: 600, color: '#1e293b' } } : undefined,
+      tooltip: { trigger: 'item', formatter: (p: unknown) => { const d = p as { dataType?: string; name?: string; data?: { source?: string; target?: string; value?: number } }; return d.dataType === 'edge' ? `${d.data?.source} → ${d.data?.target}: ${d.data?.value}` : `${d.name}` } },
+      series: [{
+        type: 'sankey',
+        top: cfg.title ? 40 : 10,
+        bottom: 20,
+        left: 30,
+        right: 30,
+        orient: (cfg.orient as 'horizontal' | 'vertical') || 'horizontal',
+        layoutIterations: 32,
+        nodeAlign: 'justify',
+        nodeWidth: 20,
+        nodeGap: 12,
+        label: { show: true, fontSize: 12, color: '#1e293b' },
+        lineStyle: { color: 'gradient', opacity: 0.4, curveness: 0.5 },
+        emphasis: { focus: 'adjacency', lineStyle: { opacity: 0.6 } },
+        data: nodes.map((n: { name: string; value?: number }) => ({ name: n.name, value: n.value })),
+        links: links.map((l: { source: string; target: string; value?: number }) => ({ source: l.source, target: l.target, value: l.value ?? 0 })),
+      }],
+    }
+  }
+
+  // 树图
+  if (type === 'tree') {
+    const buildTreeData = (items: unknown[]): Array<{ name: string; value?: number; children?: unknown[] }> => {
+      if (!Array.isArray(items)) return []
+      return items.map((item) => {
+        if (typeof item === 'object' && item !== null) {
+          const obj = item as Record<string, unknown>
+          return {
+            name: String(obj.name ?? ''),
+            value: typeof obj.value === 'number' ? obj.value : undefined,
+            children: obj.children ? buildTreeData(obj.children as unknown[]) : undefined,
+          }
+        }
+        return { name: String(item), value: 1 }
+      })
+    }
+    return {
+      color: colors,
+      title: cfg.title ? { text: cfg.title, left: 'center', textStyle: { fontSize: 14, fontWeight: 600, color: '#1e293b' } } : undefined,
+      tooltip: { trigger: 'item', formatter: '{b}' },
+      series: [{
+        type: 'tree',
+        top: cfg.title ? 40 : 10,
+        bottom: 20,
+        left: 60,
+        right: 60,
+        orient: (cfg.orient as 'horizontal' | 'vertical') || 'horizontal',
+        symbol: 'circle',
+        symbolSize: 8,
+        initialTreeDepth: 3,
+        label: { position: 'left', verticalAlign: 'middle', align: 'right', fontSize: 12, color: '#1e293b' },
+        leaves: { label: { position: 'right', verticalAlign: 'middle', align: 'left' } },
+        expandAndCollapse: true,
+        animationDuration: 550,
+        animationDurationUpdate: 750,
+        emphasis: { focus: 'descendant' },
+        data: buildTreeData(cfg.series[0]?.children ?? cfg.series[0]?.data ?? []),
+      }],
+    }
+  }
+
+  // 关系图
+  if (type === 'graph') {
+    const nodes = cfg.series[0]?.nodes ?? []
+    const links = cfg.series[0]?.links ?? []
+    return {
+      color: colors,
+      title: cfg.title ? { text: cfg.title, left: 'center', textStyle: { fontSize: 14, fontWeight: 600, color: '#1e293b' } } : undefined,
+      tooltip: { trigger: 'item' },
+      legend: cfg.legend !== false && cfg.series.length > 1 ? { bottom: 8, textStyle: { fontSize: 12 } } : undefined,
+      series: [{
+        type: 'graph',
+        top: cfg.title ? 40 : 10,
+        bottom: 20,
+        layout: (cfg.layout as 'force' | 'circular' | 'none') || 'force',
+        roam: cfg.roam !== false,
+        draggable: true,
+        symbolSize: cfg.symbolSize || 40,
+        label: { show: true, fontSize: 11, color: '#fff' },
+        edgeLabel: cfg.edgeLabel ? { show: true, fontSize: 10, formatter: (p: unknown) => (p as { data?: { value?: number } }).data?.value ?? '' } : undefined,
+        force: cfg.layout !== 'circular' ? { repulsion: 300, edgeLength: [80, 200], gravity: 0.1 } : undefined,
+        emphasis: { focus: 'adjacency', lineStyle: { width: 3 } },
+        lineStyle: { color: 'source', curveness: 0.2, opacity: 0.6 },
+        categories: cfg.series.length > 1 ? cfg.series.map((s, i) => ({ name: s.name || `分类${i + 1}` })) : undefined,
+        data: nodes.map((n: { name: string; value?: number; symbolSize?: number }, i: number) => ({
+          name: n.name,
+          value: n.value,
+          symbolSize: n.symbolSize,
+          category: cfg.series.length > 1 ? i % cfg.series.length : undefined,
+        })),
+        links: links.map((l: { source: string; target: string; value?: number }) => ({ source: l.source, target: l.target, value: l.value })),
       }],
     }
   }

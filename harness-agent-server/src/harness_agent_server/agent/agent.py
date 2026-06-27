@@ -25,6 +25,7 @@ from ..evolution import Evolver, EvolutionScheduler, MetricsCollector, PromptAda
 from ..memory import MemoryStore
 from ..memory.tools import register_memory_tools
 from ..prompts import build_system_prompt, build_tools_overview
+from ..prompts.intent_detector import IntentDetector
 from ..skill import SkillManager
 from ..tool import ToolRegistry, register_builtin, register_web_tools
 from ..tool.filesystem import ShareFileTool
@@ -95,6 +96,9 @@ class Agent:
 
         # 技能系统：基于 MD 文件的行为增强，存储在 workspace/skills/
         self.skills = SkillManager(os.path.join(self.workspace, "skills"))
+
+        # 通用意图识别器（关键词预筛 + LLM 确认）
+        self.intent_detector = IntentDetector(self.llm)
 
         system_content = build_system_prompt(
             self.workspace,
@@ -610,15 +614,33 @@ class Agent:
     # ── 经验记忆引导 (Episodic Memory) ───────────────
 
     def _inject_episodic_context(self, user_input: str) -> None:
-        """任务开始前查询相关经验记忆，注入作为参考。同时注入工具建议和用户画像。"""
+        """任务开始前查询相关经验记忆，注入作为参考。同时注入意图引导、工具建议和用户画像。"""
         try:
             parts = []
 
-            # 经验记忆检索
-            query = user_input.strip()[:50]
-            result = self.memory.search(query)
-            if result and "未找到" not in result and "为空" not in result:
-                parts.append(f"## 相关经验记忆\n\n{result[:500]}")
+            # 意图识别和记忆检索并行执行，减少延迟
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                intent_future = pool.submit(self.intent_detector.detect, user_input)
+                memory_future = pool.submit(self.memory.search, user_input.strip()[:50])
+
+                # 收集意图结果
+                try:
+                    intents = intent_future.result(timeout=5.0)
+                    for intent_name in intents:
+                        guide = self.intent_detector.get_guide(intent_name)
+                        if guide:
+                            parts.append(guide)
+                except Exception:
+                    pass
+
+                # 收集记忆结果
+                try:
+                    result = memory_future.result(timeout=3.0)
+                    if result and "未找到" not in result and "为空" not in result:
+                        parts.append(f"## 相关经验记忆\n\n{result[:500]}")
+                except Exception:
+                    pass
 
             # 自进化：工具使用建议
             if self.config.enable_evolution:

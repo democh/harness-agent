@@ -103,12 +103,11 @@ class Evolver:
                 existing_memories=existing_memories[:1500],
             )
 
-            # LLM 调用（低温度，避免幻觉）
+            # LLM 调用（使用实例默认温度）
             resp = self._llm.chat(
                 [{"role": "system", "content": prompt}],
-                tools=[],
+                tools=None,
                 stream=False,
-                temperature=0.1,
             )
             content = resp["choices"][0]["message"].get("content", "")
 
