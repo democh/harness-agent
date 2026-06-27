@@ -347,6 +347,8 @@ class Agent:
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
                 reply = msg.get("content") or ""
+                # 任务完成时，将剩余 plan 步骤全部标记为 DONE
+                self._complete_remaining_steps()
                 self._finish_turn(user_input, reply)
                 return reply
 
@@ -692,6 +694,18 @@ class Agent:
         self._update_paradigm_level()
         self.planner.reset_flags()
         self._emit({"type": "reflection", "result": "DONE", "detail": "工具执行成功，自动推进"})
+
+    def _complete_remaining_steps(self) -> None:
+        """任务完成时，为所有未完成的 plan 步骤补发 DONE 事件。
+
+        当 LLM 输出最终回复（无 tool_calls）时，意味着任务已完成，
+        但前端需要 reflection 事件来更新每步的状态图标。
+        """
+        if not self._plan_steps or self._current_step_idx < 0:
+            return
+        while self._current_step_idx < len(self._plan_steps):
+            self._emit({"type": "reflection", "result": "DONE", "detail": "任务完成，自动标记剩余步骤"})
+            self._current_step_idx += 1
 
     # ── 动态范式升降级 ───────────────────────────────────
 
